@@ -1,0 +1,126 @@
+From e69a1a786ad2492a6d22e6d8a4268b76d540f2f0 Mon Sep 17 00:00:00 2001
+From: Octo <180629317+OctoAlgo@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:18:21 +0100
+Subject: [PATCH 40/41] GPU: count the gather and window barriers in the
+ barrier statistics
+
+record_gathers, record_gather_as, record_segment and the windowed path recorded their
+transitions without going through barstat::record, so the barrier counts left them out
+(Discussion #1). They now count as `gather` and `window`; the barriers themselves are unchanged.
+
+Kit-Source: own (diagnostics counters; no change to what is recorded)
+Kit-Licence: GPL-3.0
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/barstat.rs  |  7 +++++++
+ crates/victory-gpu/src/indirect.rs | 21 +++++++++------------
+ 2 files changed, 16 insertions(+), 12 deletions(-)
+
+diff --git a/crates/victory-gpu/src/barstat.rs b/crates/victory-gpu/src/barstat.rs
+index f37f58248..c8644d6f4 100644
+--- a/crates/victory-gpu/src/barstat.rs
++++ b/crates/victory-gpu/src/barstat.rs
+@@ -64,6 +64,11 @@ pub(crate) enum Why {
+     /// A wait before an indirect call that joined a run after a dispatch
+     /// (`VICTORY_INDIRECT_BATCH=3`, `crate::indirect::RunRules::order`).
+     RunOrder,
++    /// LOCAL (octo, inkVI): gathered records' clamps (`VICTORY_INDIRECT_GATHER`): the
++    /// budget's moves in a list's prelude, the waits around each gather and segment pass.
++    Gather,
++    /// LOCAL (octo, inkVI): a window's clamp pass (`VICTORY_INDIRECT_WINDOW`): its waits.
++    Window,
+     /// The waits of indirect mesh draws launched by the amplification
+     /// stage (`VICTORY_MESH_AMPLIFY`).
+     AmplifyWait,
+@@ -94,6 +99,8 @@ const NAMES: [&str; WHYS] = [
+     "clamp done",
+     "run",
+     "run order",
++    "gather",
++    "window",
+     "amplify wait",
+     "title copy",
+     "owed",
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index d7cb25613..9291ad2fb 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -885,7 +885,7 @@ pub(crate) fn windowed(
+         // refreshes), the table (the list's upload memory), the scratch and budget buffers. Threads past the
+         // table's count return at once and charge nothing.
+         unsafe {
+-            l.ResourceBarrier(&first);
++            crate::barstat::record(l, crate::barstat::Why::Window, &first);
+             l.SetComputeRootSignature(&c.root);
+             l.SetPipelineState(&c.pso);
+             l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+@@ -894,7 +894,7 @@ pub(crate) fn windowed(
+             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+             l.SetComputeRootUnorderedAccessView(4, budget);
+             l.Dispatch(WINDOW_SLOTS / 64, 1, 1);
+-            l.ResourceBarrier(&second);
++            crate::barstat::record(l, crate::barstat::Why::Window, &second);
+         }
+         crate::cardmeter::end(l, timed);
+         list.indirect_readable(&dst);
+@@ -1148,7 +1148,7 @@ pub(crate) fn record_segment(
+     // buffer and budget. Moving the slot buffer out of `INDIRECT_ARGUMENT` orders this pass after the reads of the
+     // slots earlier passes filled. Threads past the table's count return at once and charge nothing.
+     unsafe {
+-        l.ResourceBarrier(&first);
++        crate::barstat::record(l, crate::barstat::Why::Gather, &first);
+         l.SetComputeRootSignature(&c.root);
+         l.SetPipelineState(&c.pso);
+         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+@@ -1157,7 +1157,7 @@ pub(crate) fn record_segment(
+         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+         l.SetComputeRootUnorderedAccessView(4, budget);
+         l.Dispatch(1, 1, 1);
+-        l.ResourceBarrier(&second);
++        crate::barstat::record(l, crate::barstat::Why::Gather, &second);
+     }
+     crate::cardmeter::end(l, timed);
+     true
+@@ -1275,7 +1275,7 @@ fn record_gather_as(
+     // passes of the lists before); the second puts the list's draws behind
+     // the pass.
+     unsafe {
+-        l.ResourceBarrier(&first);
++        crate::barstat::record(l, crate::barstat::Why::Gather, &first);
+         l.SetComputeRootSignature(&c.root);
+         l.SetPipelineState(&c.pso);
+         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+@@ -1284,7 +1284,7 @@ fn record_gather_as(
+         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+         l.SetComputeRootUnorderedAccessView(4, budget);
+         l.Dispatch(records.div_ceil(64), 1, 1);
+-        l.ResourceBarrier(&second);
++        crate::barstat::record(l, crate::barstat::Why::Gather, &second);
+     }
+     true
+ }
+@@ -1306,18 +1306,15 @@ pub(crate) fn record_gathers(l: &ID3D12GraphicsCommandList, sets: &[GatherSet],
+     // SAFETY: an open list; the budget buffer is the list's own and common
+     // between its runs.
+     unsafe {
+-        l.ResourceBarrier(&[transition(budget, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
++        crate::barstat::record(l, crate::barstat::Why::Gather, &[transition(budget, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+         l2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+-        l.ResourceBarrier(&[transition(budget, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++        crate::barstat::record(l, crate::barstat::Why::Gather, &[transition(budget, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+     }
+     let mut all = true;
+     for set in sets.iter().filter(|s| s.records() > 0) {
+         all &= record_gather_as(c, l, (&set.scratch, D3D12_RESOURCE_STATE_COMMON), at, &set.src, set.table_gpu, (set.kind, set.stride, set.records()));
+     }
+-    // SAFETY: as above.
+-    unsafe {
+-        l.ResourceBarrier(&[transition(budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+-    }
++    crate::barstat::record(l, crate::barstat::Why::Gather, &[transition(budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+     all
+ }
+ 
+-- 
+2.56.0
+

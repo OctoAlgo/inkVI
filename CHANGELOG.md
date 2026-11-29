@@ -4,6 +4,29 @@ All numbers: RTX 5090, release build, the prison-cell checkpoint of `docs/scene.
 300-600 with a warm shader cache unless noted. "Desktop" = a real Wayland session; Xvfb numbers are lower and only
 compared with each other. Single runs; the 95 % range is given where we had a pooled spread.
 
+## v0.2.2 (base 4c6046614, 41 patches)
+
+Same base as v0.2.1. Three new patches: a small loader for data-only mods, the gather barriers in the barrier
+statistics (promised in Discussion #1), and the pipeline library under Proton. No frame-rate change is expected from
+any of them. Nothing was taken from fork main this round: since 2026-11-27 it follows the VIctory-NVIDIA line, and
+inkVI stays on its base for now (README, Roadmap).
+
+| step | what | measured | picture |
+|------|------|----------|---------|
+| base | unchanged: fork main 4c6046614 | | |
+| not taken | fork main after 4c6046614 (the VIctory-NVIDIA line): not audited for single fixes this round | | |
+| new | 0039 mods (own): `mods/<folder>/mod.toml` beside victory.exe, data-only byte patches, each checked before it is written; `VICTORY_MODS=0` loads none. Reports in the log ("inkVI loaded. 1 mod."); no on-screen notice yet | run 1 | run 1 |
+| new | 0040 gather barstat (own): the gather and window barriers are counted in the barrier statistics (`gather`, `window`); the barriers themselves are unchanged | tests | |
+| new | 0041 empty pipeline library (own; the same fix as fork PR #885 by Filip722, ours was #1494): under Proton a fresh cache folder never got a pipeline library, so every start made all its pipelines again | tests, run 2 | |
+| tests | under Proton 11's Wine, RTX 5070 Ti: victory-core 12/12, victory-loader 37/37, victory-gpu 321 passed, 2 failed (`drvwatch`, `memline`: fail under Wine only, as on v0.2.1); the empty-library test fails before 0041 and passes after, on stock vkd3d-proton 3.1 and on a vkd3d-proton master build | | |
+| proof | `build.sh` into an empty dir, release + diag: 41 patches applied, built in 55 s; the tree is the tested one | builds | |
+| run 1 | release, RTX 5090 desktop, prison cell, a local test mod (not shipped) that makes the title's aspect function always answer 4:3: off, then on | on: "mods: applied ... patches=1", "inkVI loaded. 1 mod."; the view zooms out by 0.72 (window frame 750 -> 540 px; expected 4:3 / 16:9 = 0.75), proportions unchanged | as expected |
+| run 2 | diag (same tree), RTX 5070 Ti headless, Chapter 1 save, empty pipeline and driver shader caches, two starts in a row | first: "no host pipeline library yet; starting an empty one", then saved (412,856 bytes), world after 8 min 11 s, 1,124 dispatches waited for their pipeline (1,069 s summed); second: library loaded (2,203 pipelines from it), world after 2 min 11 s, 240 waits (163 s); "pipelines are not kept" in neither. The driver's shader cache was warm in the second start too, so not all of the gain is the library's | no picture (Xvfb) |
+| inkVI-ultrawide | its five patches on this release (one conflict in the loader's module list, resolved), release build, RTX 5090, 5120x1440 borderless, prison cell | all its hooks applied (aspect, output size, borderless) | full 32:9, Hor+, loading screen centred: works |
+
+Open picture issue seen in run 1 (mod off): a black patch on the left wall of the cell, gone in the next start; not in
+v0.2's picture of the same view. Not traced yet.
+
 ## v0.2.1 (base 4c6046614, 38 patches)
 
 The runs of this round are on the **RTX 5070 Ti, headless (Xvfb), release**: the 5090 was busy with another job. The

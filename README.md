@@ -17,7 +17,8 @@ on it, and for an opt-in ray-tracing preview on Linux, see ThomasHFWright's
   `patches/README.md` lists every patch with its source (fork PR, upstream VIctory PR, other forks, or "own")
   and licence; each patch also carries `Kit-Source:` / `Kit-Licence:` trailers.
   v0.1 gave the tree we measure as `--pr9b` (minus four default-off experiments); v0.2 is that stack on fork main
-  `e4245f3c1`; v0.2.1 moves it to fork main `4c6046614` and adds `VICTORY_DT_MAX` (CHANGELOG.md).
+  `e4245f3c1`; v0.2.1 moves it to fork main `4c6046614` and adds `VICTORY_DT_MAX`; v0.2.2 adds a small mod loader
+  and two fixes (CHANGELOG.md).
 - `build.sh`: fetch the base, check the inputs, apply the series, build release + diagnostics.
 - `launch/`: `speed.env` (the speed preset) and the launch flags (`launch/README.md`).
 - `docs/`: the scene we measure on (`scene.md`), where in the game we can check things for you (`test-scenes.md`),
@@ -53,6 +54,18 @@ Patches are plain `git format-patch` mails; paths in this README are relative to
   `-3`, but you may need the matching hunks of 0037 to compile.
 - Every new switch is off unless set; read the patch's commit message for its switch and default.
 
+## Mods
+
+inkVI loads data-only mods: a folder `mods/<name>/` beside `victory.exe` (or the folder `VICTORY_MODS_DIR` names)
+holding a `mod.toml` of byte patches. Each patch names its place (an offset and the bytes that must be there, or a
+byte pattern that must match exactly once) and is checked before anything is written. A mod applies whole or not at
+all and can be limited to one game build. No DLLs are loaded and no third-party mods ship with the kit;
+`VICTORY_MODS=0` turns the loader off.
+
+The format is documented at the top of `crates/victory-loader/src/mods.rs`. The log says what was applied
+("inkVI loaded. 1 mod."). An on-screen notice is on the roadmap, for example "Thanks for using inkVI. 1 mod loaded."
+in the game's own phone pop-up.
+
 ## Not in this repository
 - `brighten.cso`, the compiled compute shader of #995 (`VICTORY_BRIGHTEN`): `build.sh` compiles it from the
   patched `brighten.hlsl` when `DXC=<dxc binary>` is set (`dxc -T cs_6_0 -E main`), otherwise it fetches the blob
@@ -76,23 +89,33 @@ for comparing pictures. A testing aid, work in progress: [inkVI-dive](https://gi
 
 ## Roadmap
 
-**In v0.2.1**
-- The base moved to the fork's main of 2026-11-26 23:15 UTC (`4c6046614`); why not its newest commit: CHANGELOG.md
-- `VICTORY_DT_MAX`: the game at real speed below 15 fps (off unless set)
-- From v0.2: the prison cell lit, faces and skin fixed from v0.1
+**In v0.2.2**
+- Mods: a small loader for data-only mods (see Mods)
+- The pipeline library works under Proton: a fresh cache folder now keeps its pipelines (same fix as fork PR #885)
+- The gather barriers are counted in the barrier statistics (Discussion #1)
+- From v0.2.1: `VICTORY_DT_MAX`; from v0.2: the prison cell lit, faces and skin fixed
 - Native 32:9 with a correct field of view (inkVI-ultrawide, work in progress)
 
 **Next**
-- The fork's newest base: its own wave64 shader code, the ray-tracing structure builder, the water fix
-- Ultrawide: the loading screens and the intro video at 32:9
-- Frame rate in the prison and Chapter 1
+- Frame rate on Linux, our main focus: the prison and Chapter 1 first; measurements and open leads in
+  [Discussion #2](https://github.com/OctoAlgo/inkVI/discussions/2)
+- Ultrawide: a new inkVI-ultrawide release on this kit, with the loading screens and the intro video at 32:9
+- In-game notices from inkVI itself, in the game's own phone pop-up: a test build already showed a live message from
+  the port in one (no game files changed); next is opening the pop-up ourselves, for messages like "x mods loaded"
+
+**Why inkVI stays on its base for now**
+On 2026-11-27 the fork's main moved to the VIctory-NVIDIA line. We tested it on Linux (RTX 5090, Proton 11, Series X,
+same scene): 2.7-2.8 fps, against 6.1 for inkVI on its base, and parts of the lighting were missing. The new line
+does more GPU work each frame; its ray-tracing preparation runs even with ray tracing off. So inkVI stays on
+`4c6046614` and takes single fixes from the new main, with credit. If the new line runs better on Linux later, we
+might rethink this.
 
 **Later**
-- Ray tracing, building on ThomasHFWright's [LinVxtory](https://github.com/ThomasHFWright/LinVxtory) preview and the
-  fork's structure builder
+- Ray tracing, building on TomTomAIbot's [LinVxtory](https://github.com/TomTomAIbot/LinVxtory) and its
+  ray-reconstruction work
 - Picture fixes: eyes and glasses, the black phone screen
-- Tools: the ultrawide fix on its own, and the test tooling we use
-- Quicker test scenes
+- More test tooling in [inkVI-dive](https://github.com/OctoAlgo/inkVI-dive)
+- Mods: more ways in (a folder of the user's own DLLs, other loaders' formats), opt-in only
 
 Updated with each release. Issues and test requests are welcome (`docs/test-scenes.md`).
 

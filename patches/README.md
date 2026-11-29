@@ -4,7 +4,7 @@ Applied in this order on the pinned base (`../BASE`) by `build.sh`. Each patch c
 `Kit-Licence:` trailers; squashed PR patches carry the PR author as the commit author.
 v0.2 dropped v0.1's 0012 (#927) and 0013 (#1002), both in fork main now, and renumbered the rest in order;
 0037 replaces v0.1's resolution patch 0039 (`../docs/rebase.md`). v0.2.1 (base 4c6046614) drops nothing: 0037 is now
-the resolution on 4c6046614 (it replaces the one on e4245f3c1), and 0038 (VICTORY_DT_MAX) is new.
+the resolution on 4c6046614 (it replaces the one on e4245f3c1), and 0038 (VICTORY_DT_MAX) is new. v0.2.2 (same base) adds 0039-0041.
 
 | # | patch | subject | source | licence |
 |---|-------|---------|--------|---------|
@@ -46,3 +46,6 @@ the resolution on 4c6046614 (it replaces the one on e4245f3c1), and 0038 (VICTOR
 | 0036 | `0036-own-pipeline-wait-first.patch` | the first-draw wait for every pipeline, renamed VICTORY_PIPELINE_WAIT_FIRST_MS | own (dark-cell fix: VICTORY_PIPELINE_WAIT_FIRST_MS) | GPL-3.0 |
 | 0037 | `0037-own-resolution-4c6046614.patch` | Resolution: the fork-main conflicts of this series on 4c6046614 | own (merge-time conflict resolutions, linearised) | GPL-3.0 |
 | 0038 | `0038-own-dt-max.patch` | VICTORY_DT_MAX=<seconds>: raise the game step's 1/15 s ceiling (real-time game speed below 15 fps; off by default) | own (opt-in; untested under driving/combat, see docs/known-issues.md) | GPL-3.0 |
+| 0039 | `0039-own-mods.patch` | Mods: a small loader for data-only mods (mods/<folder>/mod.toml), and a message queue for the player | own (opt-in: only mods the user puts in the folder; nothing third-party shipped) | GPL-3.0 |
+| 0040 | `0040-own-gather-barstat.patch` | GPU: count the gather and window barriers in the barrier statistics | own (diagnostics counters; no change to what is recorded) | GPL-3.0 |
+| 0041 | `0041-own-empty-pipeline-library.patch` | GPU: ask for an empty pipeline library with a null blob (Proton kept no pipelines) | own (the same fix as victory-fork PR #885 by Filip722; ours was fork PR #1494, closed as its duplicate) | GPL-3.0 |

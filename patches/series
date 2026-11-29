@@ -36,3 +36,6 @@
 0036-own-pipeline-wait-first.patch
 0037-own-resolution-4c6046614.patch
 0038-own-dt-max.patch
+0039-own-mods.patch
+0040-own-gather-barstat.patch
+0041-own-empty-pipeline-library.patch

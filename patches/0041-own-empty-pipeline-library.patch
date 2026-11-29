@@ -1,0 +1,76 @@
+From e5157139a6f077654ffce038ed4e3b4f7004e5a5 Mon Sep 17 00:00:00 2001
+From: Octo <180629317+OctoAlgo@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:18:21 +0100
+Subject: [PATCH 41/41] GPU: ask for an empty pipeline library with a null blob
+ (Proton kept no pipelines)
+
+With no saved library, open() asked for an empty one with CreatePipelineLibrary(&[]). An empty
+slice's pointer is dangling, not null, and vkd3d-proton refuses a non-null blob of length 0, so
+under Proton a fresh cache folder never got a library: every start logged "no host pipeline
+library: pipelines are not kept" and made all its pipelines again. The empty case now passes a
+null blob of length 0 through the vtable. New test: a fresh folder gives an empty library.
+Under Proton 11's Wine on an RTX 5070 Ti the rejected-blob test failed before and passes after,
+with stock vkd3d-proton 3.1 and with a vkd3d-proton master build.
+
+Kit-Source: own (the same fix as victory-fork PR #885 by Filip722; ours was fork PR #1494, closed as its duplicate)
+Kit-Licence: GPL-3.0
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/pipeline/library.rs | 33 ++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 768184855..a91ad2047 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -481,9 +481,26 @@ fn library() -> Option<&'static Library> {
+ /// adapter or driver change, damage).
+ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
+-        // SAFETY: the bytes outlive the library (kept beside it).
++        // An empty library is asked for with a null blob. An empty slice's
++        // pointer is dangling, not null, and vkd3d-proton refuses a non-null
++        // blob of length 0: under Proton a fresh cache folder then never got
++        // a library, so no start kept its pipelines (found by leonida #58
++        // and VIctory #844; our logs: "no host pipeline library yet" followed
++        // by "pipelines are not kept").
++        let blob = if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr().cast() };
++        let mut out = std::ptr::null_mut();
++        // SAFETY: the bytes outlive the library (kept beside it); `out` is
++        // an owned reference of the IID asked for when the call succeeds.
+         unsafe {
+-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
++            (Interface::vtable(device).CreatePipelineLibrary)(
++                Interface::as_raw(device),
++                blob,
++                bytes.len(),
++                &ID3D12PipelineLibrary1::IID,
++                &mut out,
++            )
++            .ok()?;
++            Ok(ID3D12PipelineLibrary1::from_raw(out))
+         }
+     };
+     let mut rejected = false;
+@@ -802,6 +819,18 @@ mod tests {
+         assert!(matches!(library._blob, Blob::None));
+     }
+ 
++    /// A fresh cache folder (no file yet) gets an empty library too: under
++    /// vkd3d-proton it did not while the empty blob's pointer was not null.
++    #[test]
++    fn a_fresh_folder_gives_an_empty_library() {
++        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
++            return; // no host GPU here
++        };
++        let library = open(&device, Blob::None).expect("an empty library");
++        // SAFETY: a plain query on a live library.
++        assert!(unsafe { library.library.GetSerializedSize() } > 0);
++    }
++
+     /// A mapped file reads as the file's bytes, a file written through a
+     /// mapping holds what was written, and the library's file can be
+     /// replaced while it is mapped (or the new one waits as the next).
+-- 
+2.56.0
+

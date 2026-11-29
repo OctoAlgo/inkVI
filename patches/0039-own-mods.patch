@@ -1,0 +1,680 @@
+From 38493657bcaedf0767a13ff5a0008947fe590872 Mon Sep 17 00:00:00 2001
+From: Octo <180629317+OctoAlgo@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:18:21 +0100
+Subject: [PATCH 39/41] Mods: a small loader for data-only mods
+ (mods/<folder>/mod.toml), and a message queue for the player
+
+victory-loader/src/mods.rs reads `mods/<folder>/mod.toml` beside victory.exe (or the folder
+VICTORY_MODS_DIR names; VICTORY_MODS=0 loads none) and applies its byte patches to the mapped
+title before any title code runs. Data only: no DLLs are loaded. Every patch names its place
+(`rva` + `expect`, or a `pattern` that must match exactly once in the code) and is checked
+before the first byte is written; a mod applies whole or not at all, an optional `game` hash
+limits it to one build, and a patch overlapping an earlier mod's refuses the later mod.
+Folders go in name order. The format is documented at the top of mods.rs.
+
+victory-core/src/notify.rs is a small queue of messages for the player. The loader posts what it
+loaded ("inkVI loaded. 1 mod."); for now every message goes to the log only.
+The planned display is the title's own phone pop-up (README, Next).
+
+Kit-Source: own (opt-in: only mods the user puts in the folder; nothing third-party shipped)
+Kit-Licence: GPL-3.0
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                           |   3 +
+ crates/victory-core/Cargo.toml       |   1 +
+ crates/victory-core/src/lib.rs       |   2 +
+ crates/victory-core/src/notify.rs    |  71 +++++
+ crates/victory-loader/Cargo.toml     |   2 +
+ crates/victory-loader/src/hooks.rs   |   2 +-
+ crates/victory-loader/src/lib.rs     |   2 +
+ crates/victory-loader/src/mods.rs    | 453 +++++++++++++++++++++++++++
+ crates/victory-loader/src/windows.rs |   5 +
+ 9 files changed, 540 insertions(+), 1 deletion(-)
+ create mode 100644 crates/victory-core/src/notify.rs
+ create mode 100644 crates/victory-loader/src/mods.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 29bab8c72..4a53d2d23 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -654,6 +654,7 @@ dependencies = [
+  "tempfile",
+  "thiserror",
+  "toml",
++ "tracing",
+  "tracing-subscriber",
+ ]
+ 
+@@ -708,8 +709,10 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "blake3",
++ "serde",
+  "tempfile",
+  "thiserror",
++ "toml",
+  "tracing",
+  "victory-core",
+  "victory-pe",
+diff --git a/crates/victory-core/Cargo.toml b/crates/victory-core/Cargo.toml
+index 19f69d58b..52aaa9aed 100644
+--- a/crates/victory-core/Cargo.toml
++++ b/crates/victory-core/Cargo.toml
+@@ -12,6 +12,7 @@ anyhow.workspace = true
+ thiserror.workspace = true
+ serde.workspace = true
+ toml.workspace = true
++tracing.workspace = true
+ tracing-subscriber.workspace = true
+ 
+ [dev-dependencies]
+diff --git a/crates/victory-core/src/lib.rs b/crates/victory-core/src/lib.rs
+index 011df7e12..2789dca22 100644
+--- a/crates/victory-core/src/lib.rs
++++ b/crates/victory-core/src/lib.rs
+@@ -4,9 +4,11 @@
+ //! * [`policy`]: the runtime half of rule #1, refusing to write
+ //!   game-derived data into the source tree.
+ //! * [`logging`]: one tracing setup for all binaries.
++//! * [`notify`]: short messages for the player (LOCAL, inkVI).
+ 
+ pub mod config;
+ pub mod logging;
++pub mod notify;
+ pub mod policy;
+ 
+ pub use config::Config;
+diff --git a/crates/victory-core/src/notify.rs b/crates/victory-core/src/notify.rs
+new file mode 100644
+index 000000000..c0bb32365
+--- /dev/null
++++ b/crates/victory-core/src/notify.rs
+@@ -0,0 +1,71 @@
++//! LOCAL (octo, inkVI): short messages for the player, from anywhere in the port.
++//!
++//! The mod loader, debug tools and later mods post a line with [`push`]; every
++//! line goes to the log at once, and waits in a small queue until a display
++//! takes it with [`take`]. The display planned first is the title's own phone
++//! notification, called on the title's script thread (its natives must run
++//! there), so the queue is the hand-over between whoever posts and that thread.
++//! With no display yet the log is all there is.
++//!
++//! `VICTORY_NOTIFY=0` keeps the log lines but queues nothing.
++
++use std::collections::VecDeque;
++use std::sync::Mutex;
++
++/// Lines kept for a display at most; the oldest go first.
++const KEEP: usize = 16;
++
++/// One message for the player.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Note {
++    /// Who posted it ("inkVI", "mods", a mod's name), shown as the title.
++    pub from: String,
++    pub text: String,
++}
++
++static QUEUE: Mutex<VecDeque<Note>> = Mutex::new(VecDeque::new());
++
++fn queue_on() -> bool {
++    std::env::var("VICTORY_NOTIFY").map_or(true, |v| v != "0")
++}
++
++/// Posts `text` from `from`: logged now, shown when a display takes it.
++pub fn push(from: &str, text: impl Into<String>) {
++    let note = Note { from: from.to_owned(), text: text.into() };
++    tracing::info!(from = %note.from, "notify: {}", note.text);
++    if queue_on() {
++        add(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()), note);
++    }
++}
++
++/// Takes the oldest waiting message, if any (for a display).
++pub fn take() -> Option<Note> {
++    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
++}
++
++fn add(q: &mut VecDeque<Note>, note: Note) {
++    if q.len() == KEEP {
++        q.pop_front();
++    }
++    q.push_back(note);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn note(i: usize) -> Note {
++        Note { from: "t".into(), text: i.to_string() }
++    }
++
++    #[test]
++    fn the_queue_keeps_the_newest_lines_in_order() {
++        let mut q = VecDeque::new();
++        for i in 0..KEEP + 3 {
++            add(&mut q, note(i));
++        }
++        assert_eq!(q.len(), KEEP);
++        assert_eq!(q.front(), Some(&note(3)));
++        assert_eq!(q.back(), Some(&note(KEEP + 2)));
++    }
++}
+diff --git a/crates/victory-loader/Cargo.toml b/crates/victory-loader/Cargo.toml
+index 0f3497b00..8161b72ce 100644
+--- a/crates/victory-loader/Cargo.toml
++++ b/crates/victory-loader/Cargo.toml
+@@ -14,6 +14,8 @@ anyhow.workspace = true
+ thiserror.workspace = true
+ tracing.workspace = true
+ blake3.workspace = true
++serde.workspace = true
++toml.workspace = true
+ 
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = [
+diff --git a/crates/victory-loader/src/hooks.rs b/crates/victory-loader/src/hooks.rs
+index b6e117fdc..be0f4f520 100644
+--- a/crates/victory-loader/src/hooks.rs
++++ b/crates/victory-loader/src/hooks.rs
+@@ -85,7 +85,7 @@ unsafe fn apply(base: usize, p: &Patch) -> bool {
+ ///
+ /// # Safety
+ /// `at..at + new.len()` is mapped image memory that no thread is executing.
+-unsafe fn write(at: *mut u8, new: &[u8]) -> bool {
++pub(crate) unsafe fn write(at: *mut u8, new: &[u8]) -> bool {
+     let mut old = 0;
+     // SAFETY: changing the protection of those bytes only, restored below.
+     if unsafe { VirtualProtect(at as _, new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
+index 300aa136c..84acaedbf 100644
+--- a/crates/victory-loader/src/lib.rs
++++ b/crates/victory-loader/src/lib.rs
+@@ -27,6 +27,8 @@ mod crash;
+ // LOCAL (octo): the testers build's `VICTORY_NO_WATCHDOG` hook (upstream PR #454).
+ #[cfg(windows)]
+ mod hooks;
++// LOCAL (octo, inkVI): mods/<folder>/mod.toml, applied before the title runs.
++mod mods;
+ pub mod prepare;
+ pub mod resolve;
+ #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-loader/src/mods.rs b/crates/victory-loader/src/mods.rs
+new file mode 100644
+index 000000000..2c2e72c32
+--- /dev/null
++++ b/crates/victory-loader/src/mods.rs
+@@ -0,0 +1,453 @@
++//! LOCAL (octo, inkVI): mods, found by backends and applied before the title runs.
++//!
++//! A backend is one way of finding mods. The first one reads
++//! `mods/<folder>/mod.toml`: data only, byte patches into the mapped title,
++//! each checked against the bytes it replaces (the same rule as `hooks`).
++//! Later backends (a folder of DLLs the user puts there, another loader's
++//! format) plug in beside it; every backend's mods end up as the same [`Mod`],
++//! so one count covers all of them.
++//!
++//! ```toml
++//! name = "Ultrawide aspect"
++//! enabled = true                  # false: installed, but off
++//! game = "b99f876b74d4a77f"       # optional: the build's BLAKE3, hex, a prefix is enough
++//!
++//! [[patch]]
++//! what = "aspect from the real window size"
++//! rva = 0x73c799                  # where, as an offset in the image ...
++//! expect = "84 c0 75 0a c5"       # ... and what must be there
++//! write = "84 c0 75 12 c5"        # jne wide -> jne out
++//!
++//! [[patch]]
++//! pattern = "45 0f 2f ?? 76 ??"   # or found by bytes: must match exactly once in the code
++//! offset = 4                      # where `write` goes, from the pattern's start (default 0)
++//! write = "eb"                    # `expect` is optional here
++//! ```
++//!
++//! A mod applies whole or not at all: every patch is found and checked before
++//! the first byte is written, and a patch that overlaps one an earlier mod
++//! wrote refuses the later mod. Folders go in name order.
++//!
++//! Where: `mods` beside `victory.exe`, or the folder `VICTORY_MODS_DIR` names.
++//! `VICTORY_MODS=0` loads none.
++
++use std::path::{Path, PathBuf};
++
++use serde::Deserialize;
++
++pub(crate) const MODS_ENV: &str = "VICTORY_MODS";
++pub(crate) const MODS_DIR_ENV: &str = "VICTORY_MODS_DIR";
++
++/// A mod a backend found, not applied yet.
++#[derive(Debug)]
++pub(crate) struct Mod {
++    pub name: String,
++    pub folder: String,
++    pub backend: &'static str,
++    pub enabled: bool,
++    /// BLAKE3 prefix of the build it is made for (hex, lower case).
++    pub game: Option<String>,
++    pub patches: Vec<Patch>,
++}
++
++#[derive(Debug, Clone)]
++pub(crate) struct Patch {
++    pub what: String,
++    pub at: Where,
++    pub expect: Option<Vec<u8>>,
++    pub write: Vec<u8>,
++}
++
++#[derive(Debug, Clone)]
++pub(crate) enum Where {
++    Rva(u32),
++    Pattern { bytes: Vec<Option<u8>>, offset: i64 },
++}
++
++/// One way of finding mods in a folder.
++pub(crate) trait Backend {
++    fn name(&self) -> &'static str;
++    /// Every mod in `dir`, or why a folder that looked like one is not.
++    fn discover(&self, dir: &Path) -> Vec<Result<Mod, String>>;
++}
++
++/// `mods/<folder>/mod.toml`.
++pub(crate) struct TomlMods;
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct ModFile {
++    name: Option<String>,
++    #[serde(default = "yes")]
++    enabled: bool,
++    game: Option<String>,
++    #[serde(default, rename = "patch")]
++    patches: Vec<PatchFile>,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct PatchFile {
++    what: Option<String>,
++    rva: Option<u32>,
++    pattern: Option<String>,
++    #[serde(default)]
++    offset: i64,
++    expect: Option<String>,
++    write: String,
++}
++
++fn yes() -> bool {
++    true
++}
++
++impl Backend for TomlMods {
++    fn name(&self) -> &'static str {
++        "mod.toml"
++    }
++
++    fn discover(&self, dir: &Path) -> Vec<Result<Mod, String>> {
++        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
++        let mut folders: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.join("mod.toml").is_file()).collect();
++        folders.sort();
++        folders
++            .iter()
++            .map(|f| {
++                let folder = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++                let bytes = std::fs::read(f.join("mod.toml")).map_err(|e| format!("{folder}: mod.toml: {e}"))?;
++                parse(&folder, &bytes).map_err(|e| format!("{folder}: {e}"))
++            })
++            .collect()
++    }
++}
++
++/// Reads one `mod.toml` (UTF-8, a byte-order mark allowed).
++pub(crate) fn parse(folder: &str, bytes: &[u8]) -> Result<Mod, String> {
++    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
++        return Err("mod.toml is UTF-16; save it as UTF-8".into());
++    }
++    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
++    let text = std::str::from_utf8(bytes).map_err(|_| "mod.toml is not UTF-8".to_string())?;
++    let file: ModFile = toml::from_str(text).map_err(|e| format!("mod.toml: {}", e.message()))?;
++    if file.patches.is_empty() {
++        return Err("no [[patch]]".into());
++    }
++    let game = match file.game {
++        Some(g) if g.is_empty() || !g.chars().all(|c| c.is_ascii_hexdigit()) => return Err("game: hex digits of the build's BLAKE3".into()),
++        g => g.map(|g| g.to_ascii_lowercase()),
++    };
++    let patches = file
++        .patches
++        .into_iter()
++        .enumerate()
++        .map(|(i, p)| patch(p).map_err(|e| format!("patch {}: {e}", i + 1)))
++        .collect::<Result<_, _>>()?;
++    Ok(Mod {
++        name: file.name.unwrap_or_else(|| folder.to_owned()),
++        folder: folder.to_owned(),
++        backend: "mod.toml",
++        enabled: file.enabled,
++        game,
++        patches,
++    })
++}
++
++fn patch(p: PatchFile) -> Result<Patch, String> {
++    let write = hex(&p.write, false)?.into_iter().flatten().collect::<Vec<u8>>();
++    if write.is_empty() {
++        return Err("write is empty".into());
++    }
++    let expect = p.expect.map(|e| hex(&e, false).map(|b| b.into_iter().flatten().collect::<Vec<u8>>())).transpose()?;
++    if expect.as_ref().is_some_and(|e| e.len() != write.len()) {
++        return Err("expect and write differ in length".into());
++    }
++    let at = match (p.rva, p.pattern) {
++        (Some(rva), None) => {
++            if expect.is_none() {
++                return Err("a patch at an rva needs expect".into());
++            }
++            if p.offset != 0 {
++                return Err("offset goes with pattern, not rva".into());
++            }
++            Where::Rva(rva)
++        }
++        (None, Some(pat)) => {
++            let bytes = hex(&pat, true)?;
++            if bytes.iter().all(Option::is_none) {
++                return Err("pattern has no fixed byte".into());
++            }
++            Where::Pattern { bytes, offset: p.offset }
++        }
++        _ => return Err("give rva or pattern, one of them".into()),
++    };
++    let what = p.what.unwrap_or_else(|| match &at {
++        Where::Rva(r) => format!("{r:#x}"),
++        Where::Pattern { .. } => "pattern".into(),
++    });
++    Ok(Patch { what, at, expect, write })
++}
++
++/// "84 c0 ?? 0a": bytes as two hex digits, `??` (only when `wild`) any byte.
++fn hex(s: &str, wild: bool) -> Result<Vec<Option<u8>>, String> {
++    s.split_whitespace()
++        .map(|b| match b {
++            "??" if wild => Ok(None),
++            b if b.len() == 2 => u8::from_str_radix(b, 16).map(Some).map_err(|_| format!("{b:?} is not a byte")),
++            b => Err(format!("{b:?} is not a byte (two hex digits{})", if wild { " or ??" } else { "" })),
++        })
++        .collect()
++}
++
++/// The mapped image as the planner sees it: (rva, bytes, executable) a section.
++pub(crate) struct Image<'a> {
++    pub sections: Vec<(u32, &'a [u8], bool)>,
++}
++
++impl Image<'_> {
++    fn at(&self, rva: u32, len: usize) -> Option<&[u8]> {
++        self.sections.iter().find_map(|&(start, bytes, _)| {
++            let off = rva.checked_sub(start)? as usize;
++            bytes.get(off..off.checked_add(len)?)
++        })
++    }
++
++    fn find(&self, pat: &[Option<u8>]) -> Vec<u32> {
++        let mut hits = Vec::new();
++        for &(start, bytes, exec) in &self.sections {
++            if !exec || bytes.len() < pat.len() {
++                continue;
++            }
++            for i in 0..=bytes.len() - pat.len() {
++                if pat.iter().zip(&bytes[i..]).all(|(p, b)| p.is_none_or(|p| p == *b)) {
++                    hits.push(start + i as u32);
++                }
++            }
++        }
++        hits
++    }
++}
++
++/// Where each of `m`'s patches goes, checked against the image and against
++/// `taken` (ranges earlier mods wrote). Nothing is written here.
++pub(crate) fn plan(m: &Mod, img: &Image, taken: &[(u32, u32)]) -> Result<Vec<(u32, Vec<u8>)>, String> {
++    let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
++    for p in &m.patches {
++        let rva = match &p.at {
++            Where::Rva(r) => *r,
++            Where::Pattern { bytes, offset } => match img.find(bytes)[..] {
++                [hit] => u32::try_from(hit as i64 + offset).map_err(|_| format!("{}: offset leaves the image", p.what))?,
++                ref hits => return Err(format!("{}: the pattern matches {} times, not once", p.what, hits.len())),
++            },
++        };
++        let now = img.at(rva, p.write.len()).ok_or_else(|| format!("{}: {rva:#x} is not inside one section", p.what))?;
++        if let Some(e) = &p.expect
++            && now != e.as_slice()
++        {
++            return Err(format!("{}: the bytes at {rva:#x} are not the expected ones (another game build?)", p.what));
++        }
++        let end = rva + p.write.len() as u32;
++        let overlaps = |&(a, b): &(u32, u32)| rva < b && a < end;
++        if taken.iter().any(overlaps) {
++            return Err(format!("{}: {rva:#x} is already patched by an earlier mod", p.what));
++        }
++        if out.iter().map(|(r, w)| (*r, r + w.len() as u32)).any(|r| overlaps(&r)) {
++            return Err(format!("{}: overlaps another patch of this mod", p.what));
++        }
++        out.push((rva, p.write.clone()));
++    }
++    Ok(out)
++}
++
++/// The folder mods are read from.
++#[cfg(windows)]
++fn mods_dir() -> Option<PathBuf> {
++    if let Some(d) = std::env::var_os(MODS_DIR_ENV) {
++        return Some(PathBuf::from(d));
++    }
++    Some(std::env::current_exe().ok()?.parent()?.join("mods"))
++}
++
++#[cfg(windows)]
++/// Finds, checks and applies every mod; posts the welcome line. Returns how many applied.
++///
++/// # Safety
++/// `base` is the mapped image `info` describes, whose original BLAKE3 is
++/// `hash`, and no title code is running yet.
++pub(crate) unsafe fn load(base: usize, info: &victory_pe::ImageInfo, hash: &blake3::Hash) -> usize {
++    if std::env::var(MODS_ENV).is_ok_and(|v| v == "0") {
++        tracing::info!("mods: off ({MODS_ENV}=0)");
++        victory_core::notify::push("inkVI", "inkVI loaded. Mods are off.");
++        return 0;
++    }
++    let sections = info
++        .sections
++        .iter()
++        .filter(|s| s.virtual_size > 0)
++        .map(|s| {
++            // SAFETY: a mapped section of the image (forwarded contract).
++            let bytes = unsafe { std::slice::from_raw_parts((base + s.rva as usize) as *const u8, s.virtual_size as usize) };
++            (s.rva, bytes, s.characteristics & 0x2000_0000 != 0)
++        })
++        .collect();
++    let img = Image { sections };
++    let build = hash.to_hex().to_string();
++    let backends: [&dyn Backend; 1] = [&TomlMods];
++    let dir = mods_dir();
++    let mut taken: Vec<(u32, u32)> = Vec::new();
++    let mut writes: Vec<(String, Vec<(u32, Vec<u8>)>)> = Vec::new();
++    for b in backends {
++        let Some(dir) = &dir else { break };
++        for found in b.discover(dir) {
++            let m = match found {
++                Ok(m) => m,
++                Err(e) => {
++                    tracing::warn!(backend = b.name(), "mods: skipped {e}");
++                    continue;
++                }
++            };
++            if !m.enabled {
++                tracing::info!(backend = m.backend, "mods: {} is off (enabled = false)", m.name);
++                continue;
++            }
++            if let Some(g) = &m.game
++                && !build.starts_with(g.as_str())
++            {
++                tracing::warn!(backend = m.backend, "mods: skipped {}: made for another game build", m.name);
++                continue;
++            }
++            match plan(&m, &img, &taken) {
++                Ok(w) => {
++                    taken.extend(w.iter().map(|(r, b)| (*r, r + b.len() as u32)));
++                    writes.push((format!("{} ({})", m.name, m.folder), w));
++                }
++                Err(e) => tracing::warn!(backend = m.backend, "mods: skipped {}: {e}", m.name),
++            }
++        }
++    }
++    drop(img);
++    let mut applied = 0;
++    for (name, w) in writes {
++        // SAFETY: each range was checked to lie in one mapped section; no title code runs.
++        let ok = w.iter().all(|(rva, bytes)| unsafe { crate::hooks::write((base + *rva as usize) as *mut u8, bytes) });
++        if ok {
++            applied += 1;
++            tracing::info!(patches = w.len(), "mods: applied {name}");
++        } else {
++            tracing::error!("mods: {name}: a write failed part way (memory protection)");
++        }
++    }
++    let dir = dir.map(|d| d.display().to_string()).unwrap_or_default();
++    tracing::info!(applied, dir, "mods loaded");
++    let text = match applied {
++        0 => "inkVI loaded.".to_owned(),
++        1 => "inkVI loaded. 1 mod.".to_owned(),
++        n => format!("inkVI loaded. {n} mods."),
++    };
++    victory_core::notify::push("inkVI", text);
++    applied
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const CODE: &[u8] = &[0x90, 0x84, 0xC0, 0x75, 0x0A, 0xC5, 0x90, 0x45, 0x0F, 0x2F, 0x11, 0x76, 0x22, 0x90];
++
++    fn img() -> Image<'static> {
++        Image { sections: vec![(0x1000, CODE, true), (0x2000, &[0x84, 0xC0, 0x75, 0x0A, 0xC5], false)] }
++    }
++
++    fn one(toml: &str) -> Result<Mod, String> {
++        parse("folder", toml.as_bytes())
++    }
++
++    const AT_RVA: &str = "name = \"A\"\n[[patch]]\nrva = 0x1001\nexpect = \"84 c0 75 0a c5\"\nwrite = \"48 83 c4 28 c3\"\n";
++
++    #[test]
++    fn a_patch_at_an_rva_is_planned_where_its_bytes_are() {
++        let m = one(AT_RVA).unwrap();
++        assert_eq!(m.name, "A");
++        assert!(m.enabled);
++        assert_eq!(plan(&m, &img(), &[]).unwrap(), vec![(0x1001, vec![0x48, 0x83, 0xC4, 0x28, 0xC3])]);
++    }
++
++    #[test]
++    fn a_pattern_counts_only_in_code_and_must_match_once() {
++        // the data section holds the same bytes: not counted
++        let m = one("[[patch]]\npattern = \"84 c0 ?? 0a\"\noffset = 2\nwrite = \"eb\"\n").unwrap();
++        assert_eq!(m.name, "folder");
++        assert_eq!(plan(&m, &img(), &[]).unwrap(), vec![(0x1003, vec![0xEB])]);
++        let twice = one("[[patch]]\npattern = \"90\"\nwrite = \"cc\"\n").unwrap();
++        assert!(plan(&twice, &img(), &[]).unwrap_err().contains("3 times"));
++        let none = one("[[patch]]\npattern = \"12 34\"\nwrite = \"cc cc\"\n").unwrap();
++        assert!(plan(&none, &img(), &[]).unwrap_err().contains("0 times"));
++    }
++
++    #[test]
++    fn other_bytes_refuse_the_whole_mod() {
++        let m = one(&format!("{AT_RVA}[[patch]]\nrva = 0x1007\nexpect = \"00\"\nwrite = \"90\"\n")).unwrap();
++        assert!(plan(&m, &img(), &[]).unwrap_err().contains("not the expected ones"));
++    }
++
++    #[test]
++    fn a_later_mod_cannot_write_over_an_earlier_one() {
++        let m = one(AT_RVA).unwrap();
++        assert!(plan(&m, &img(), &[(0x1004, 0x1006)]).unwrap_err().contains("earlier mod"));
++        assert!(plan(&m, &img(), &[(0x1006, 0x1008)]).is_ok());
++        let twice = one(&format!("{AT_RVA}[[patch]]\nrva = 0x1003\nexpect = \"75\"\nwrite = \"eb\"\n")).unwrap();
++        assert!(plan(&twice, &img(), &[]).unwrap_err().contains("this mod"));
++    }
++
++    #[test]
++    fn a_patch_must_stay_inside_one_section() {
++        let m = one("[[patch]]\nrva = 0x100c\nexpect = \"22 90 00\"\nwrite = \"00 00 00\"\n").unwrap();
++        assert!(plan(&m, &img(), &[]).unwrap_err().contains("not inside one section"));
++    }
++
++    #[test]
++    fn bad_files_are_refused_with_a_reason() {
++        let bad = |t: &str| one(t).unwrap_err();
++        assert!(bad("name = \"x\"\n").contains("no [[patch]]"));
++        assert!(bad("[[patch]]\nrva = 1\nwrite = \"90\"\n").contains("needs expect"));
++        assert!(bad("[[patch]]\nrva = 1\npattern = \"90\"\nwrite = \"90\"\n").contains("one of them"));
++        assert!(bad("[[patch]]\nrva = 1\nexpect = \"90 90\"\nwrite = \"90\"\n").contains("length"));
++        assert!(bad("[[patch]]\npattern = \"?? ??\"\nwrite = \"90\"\n").contains("no fixed byte"));
++        assert!(bad("[[patch]]\nrva = 1\nexpect = \"9\"\nwrite = \"90\"\n").contains("not a byte"));
++        assert!(bad("[[patch]]\nrva = 1\nexpect = \"??\"\nwrite = \"90\"\n").contains("not a byte"));
++        assert!(bad("[[patch]]\nrva = 1\noffset = 2\nexpect = \"90\"\nwrite = \"90\"\n").contains("offset"));
++        assert!(bad("game = \"xyz\"\n[[patch]]\nrva = 1\nexpect = \"90\"\nwrite = \"90\"\n").contains("game"));
++        assert!(bad("colour = 1\n[[patch]]\nrva = 1\nexpect = \"90\"\nwrite = \"90\"\n").contains("mod.toml"));
++    }
++
++    #[test]
++    fn encodings_a_windows_editor_writes() {
++        let mut bom = vec![0xEF, 0xBB, 0xBF];
++        bom.extend_from_slice(AT_RVA.as_bytes());
++        assert!(parse("f", &bom).is_ok());
++        assert!(parse("f", &[0xFF, 0xFE, b'n', 0]).unwrap_err().contains("UTF-16"));
++    }
++
++    #[test]
++    fn off_and_build_bound_mods_are_read_as_such() {
++        let m = one(&format!("enabled = false\ngame = \"B99F87\"\n{AT_RVA}")).unwrap();
++        assert!(!m.enabled);
++        assert_eq!(m.game.as_deref(), Some("b99f87"));
++    }
++
++    #[test]
++    fn folders_are_read_in_name_order_and_a_broken_one_says_which() {
++        let dir = std::env::temp_dir().join(format!("inkvi-mods-test-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        for (f, t) in [("b_second", AT_RVA), ("a_first", AT_RVA), ("c_broken", "nope")] {
++            std::fs::create_dir_all(dir.join(f)).unwrap();
++            std::fs::write(dir.join(f).join("mod.toml"), t).unwrap();
++        }
++        std::fs::create_dir_all(dir.join("d_no_file")).unwrap();
++        let found = TomlMods.discover(&dir);
++        std::fs::remove_dir_all(&dir).unwrap();
++        assert_eq!(found.len(), 3);
++        assert_eq!(found[0].as_ref().unwrap().folder, "a_first");
++        assert_eq!(found[1].as_ref().unwrap().folder, "b_second");
++        assert!(found[2].as_ref().unwrap_err().starts_with("c_broken: "));
++    }
++}
+diff --git a/crates/victory-loader/src/windows.rs b/crates/victory-loader/src/windows.rs
+index a2e15015d..2c997f911 100644
+--- a/crates/victory-loader/src/windows.rs
++++ b/crates/victory-loader/src/windows.rs
+@@ -97,6 +97,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+         // SAFETY: just mapped, and no title code has run.
+         unsafe { crate::hooks::set_dt_max(loaded.base(), &loaded.info, secs) };
+     }
++    // LOCAL (octo, inkVI): mods/<folder>/mod.toml patches, after the port's own hooks.
++    if !loaded.info.is_dll() {
++        // SAFETY: just mapped, and no title code has run.
++        unsafe { crate::mods::load(loaded.base(), &loaded.info, &prepared.original_hash) };
++    }
+     #[cfg(feature = "diagnostics")]
+     crate::hooks::start_dt_probe(loaded.base(), &prepared.original_hash);
+     tracing::info!(
+-- 
+2.56.0
+
